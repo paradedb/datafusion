@@ -815,5 +815,18 @@ GROUP BY k ORDER BY MAX(v) DESC NULLS LAST LIMIT 1;
 ----
 0 3
 
+# A NaN that arrives after the smaller keys must not replace one of them.
+query R
+SELECT k FROM (VALUES
+  (CAST(1 AS DOUBLE)),
+  (CAST(2 AS DOUBLE)),
+  (CAST('NaN' AS DOUBLE)),
+  (CAST(3 AS DOUBLE))
+) AS t(k)
+GROUP BY k ORDER BY k LIMIT 2;
+----
+1
+2
+
 statement ok
 set datafusion.execution.target_partitions = 4;

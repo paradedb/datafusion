@@ -131,7 +131,10 @@ where
         let vals = self.batch.as_primitive::<VAL>();
         let new_val = vals.value(row_idx);
         let worst_val = self.heap.worst_val().expect("Missing root");
-        (!self.desc && new_val > *worst_val) || (self.desc && new_val < *worst_val)
+        // The heap orders its values with `comp`. A float NaN is neither `>` nor `<` any value.
+        let ordering = new_val.comp(worst_val);
+        (!self.desc && ordering == Ordering::Greater)
+            || (self.desc && ordering == Ordering::Less)
     }
 
     fn worst_map_idx(&self) -> usize {
