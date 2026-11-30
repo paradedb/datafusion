@@ -157,7 +157,8 @@ impl PriorityMap {
 mod tests {
     use super::*;
     use arrow::array::{
-        Int64Array, LargeStringArray, RecordBatch, StringArray, StringViewArray,
+        Float64Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
+        StringViewArray,
     };
     use arrow::datatypes::{Field, Schema, SchemaRef};
     use arrow::util::pretty::pretty_format_batches;
@@ -260,6 +261,32 @@ mod tests {
         | trace_id | timestamp_ms |
         +----------+--------------+
         | 1        | 1            |
+        +----------+--------------+
+        "
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn should_ignore_nan_above_a_full_heap() -> Result<()> {
+        let ids: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+        let vals: ArrayRef = Arc::new(Float64Array::from(vec![1.0, f64::NAN, 2.0]));
+        let mut agg = PriorityMap::new(DataType::Int64, DataType::Float64, 1, false)?;
+        agg.set_batch(ids, vals);
+        agg.insert(0)?;
+        agg.insert(1)?;
+        agg.insert(2)?;
+
+        let cols = agg.emit()?;
+        let batch = RecordBatch::try_new(test_schema_value(DataType::Float64), cols)?;
+        let actual = format!("{}", pretty_format_batches(&[batch])?);
+
+        assert_snapshot!(actual, @r"
+        +----------+--------------+
+        | trace_id | timestamp_ms |
+        +----------+--------------+
+        | 1        | 1.0          |
         +----------+--------------+
         "
         );

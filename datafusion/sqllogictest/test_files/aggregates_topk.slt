@@ -789,3 +789,44 @@ drop table topk_two_groups;
 
 statement ok
 drop table t0;
+
+# Repeated NaN keys must form one group. Evicting that group must also work.
+statement ok
+set datafusion.execution.target_partitions = 1;
+
+query RI
+SELECT k, MAX(v) FROM (VALUES
+  (CAST('NaN' AS DOUBLE), 1),
+  (CAST('NaN' AS DOUBLE), 2),
+  (CAST(0 AS DOUBLE), 3)
+) AS t(k, v)
+GROUP BY k ORDER BY MAX(v) DESC NULLS LAST LIMIT 3;
+----
+0 3
+NaN 2
+
+query RI
+SELECT k, MAX(v) FROM (VALUES
+  (CAST('NaN' AS DOUBLE), 1),
+  (CAST('NaN' AS DOUBLE), 2),
+  (CAST(0 AS DOUBLE), 3)
+) AS t(k, v)
+GROUP BY k ORDER BY MAX(v) DESC NULLS LAST LIMIT 1;
+----
+0 3
+
+# A NaN that arrives after the smaller keys must not replace one of them.
+query R
+SELECT k FROM (VALUES
+  (CAST(1 AS DOUBLE)),
+  (CAST(2 AS DOUBLE)),
+  (CAST('NaN' AS DOUBLE)),
+  (CAST(3 AS DOUBLE))
+) AS t(k)
+GROUP BY k ORDER BY k LIMIT 2;
+----
+1
+2
+
+statement ok
+set datafusion.execution.target_partitions = 4;
