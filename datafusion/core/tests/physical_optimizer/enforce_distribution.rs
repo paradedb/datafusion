@@ -855,9 +855,11 @@ fn range_satisfaction_config_matrix() -> Result<()> {
     let config_cases = [
         // subset  preserve  target   exact  subset  incompatible
         (NOT_MET, DISABLED, EQUAL, [Reuse, Hash, Hash]),
-        (NOT_MET, DISABLED, GREATER, [Hash, Hash, Hash]),
+        // An exact range that cannot scale to the target is preserved rather
+        // than hashed to reach the requested parallelism.
+        (NOT_MET, DISABLED, GREATER, [Reuse, Hash, Hash]),
         (NOT_MET, NOT_MET, EQUAL, [Reuse, Hash, Hash]),
-        (NOT_MET, NOT_MET, GREATER, [Hash, Hash, Hash]),
+        (NOT_MET, NOT_MET, GREATER, [Reuse, Hash, Hash]),
         (NOT_MET, MET, EQUAL, [Reuse, Hash, Hash]),
         (NOT_MET, MET, GREATER, [Reuse, Reuse, Hash]),
         (MET, DISABLED, EQUAL, [Reuse, Reuse, Hash]),
@@ -1998,26 +2000,21 @@ fn range_requirement_scales_within_sample_resolution() -> Result<()> {
             .to_plan(requirement, &DISTRIB_DISTRIB_SORT);
         let rendered = displayable(plan.as_ref()).indent(true).to_string();
         let child = Arc::clone(plan.children()[0]);
-        if target <= range.max_partition_count() {
-            let Partitioning::Range(actual) = child.output_partitioning() else {
-                panic!("range partitioning lost for target {target}: {rendered}");
-            };
-            let expected_count = if (4..=6).contains(&target) { target } else { 3 };
-            assert_eq!(actual.partition_count(), expected_count, "{rendered}");
-            assert_eq!(actual.samples(), range.samples());
-            assert_eq!(
-                actual.split_points(),
-                range.scale(expected_count).unwrap().split_points()
-            );
-        } else {
-            let Partitioning::Hash(_, actual_count) = child.output_partitioning() else {
-                panic!("insufficient samples must fall back to hash: {rendered}");
-            };
-            assert_eq!(*actual_count, target, "{rendered}");
-        }
+        // Above sample capacity, the satisfying range is preserved at its
+        // current partition count instead of falling back to hash.
+        let Partitioning::Range(actual) = child.output_partitioning() else {
+            panic!("range partitioning lost for target {target}: {rendered}");
+        };
+        let expected_count = if (4..=6).contains(&target) { target } else { 3 };
+        assert_eq!(actual.partition_count(), expected_count, "{rendered}");
+        assert_eq!(actual.samples(), range.samples());
+        assert_eq!(
+            actual.split_points(),
+            range.scale(expected_count).unwrap().split_points()
+        );
         assert_eq!(
             rendered.matches("RepartitionExec:").count(),
-            usize::from(target > 3)
+            usize::from((4..=6).contains(&target))
         );
     }
     Ok(())
@@ -2223,7 +2220,7 @@ fn scaled_range_does_not_replace_native_hash_reference() -> Result<()> {
 }
 
 #[test]
-fn range_fallback_preserves_target_parallelism() -> Result<()> {
+fn range_preservation_prefers_larger_unscalable_input() -> Result<()> {
     let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
     let input =
         |count: usize, rows_per_partition: usize| -> Result<Arc<dyn ExecutionPlan>> {
@@ -2266,14 +2263,16 @@ fn range_fallback_preserves_target_parallelism() -> Result<()> {
             let Partitioning::Range(range) = child.output_partitioning() else {
                 panic!("{rendered}")
             };
-            assert_eq!(range.partition_count(), 4, "{rendered}");
+            // The larger 3-partition input cannot scale to 4, so it is
+            // preserved and becomes the reference for the other input.
+            assert_eq!(range.partition_count(), 3, "{rendered}");
         }
     }
     Ok(())
 }
 
 #[test]
-fn range_hash_join_falls_back_above_max_partitions() -> Result<()> {
+fn range_hash_join_preserves_satisfying_range_above_max_partitions() -> Result<()> {
     let left = parquet_exec();
     let right = parquet_exec_with_output_partitioning(range_partitioning(
         "a",
@@ -2286,16 +2285,15 @@ fn range_hash_join_falls_back_above_max_partitions() -> Result<()> {
         .with_query_execution_partitions(8)
         .to_plan(join, &DISTRIB_DISTRIB_SORT);
     let rendered = displayable(plan.as_ref()).indent(true).to_string();
-    assert_eq!(
-        rendered.matches("partitioning=Hash([a@0], 8)").count(),
-        2,
-        "{rendered}"
-    );
+    // The range cannot scale to 8 partitions, so it is kept at 4 and the other
+    // side is repartitioned to match it instead of hashing both sides.
+    assert!(!rendered.contains("partitioning=Hash"), "{rendered}");
     assert_eq!(
         rendered.matches("RepartitionExec:").count(),
-        2,
+        1,
         "{rendered}"
     );
+    assert!(rendered.contains("partitioning=Range"), "{rendered}");
     Ok(())
 }
 
@@ -2425,9 +2423,16 @@ async fn range_hash_join_scaling_preserves_rows() -> Result<()> {
                 .with_query_execution_partitions(target)
                 .to_plan(join, &DISTRIB_DISTRIB_SORT);
             let rendered = displayable(plan.as_ref()).indent(true).to_string();
-            let expected_count = target;
+            // Above sample capacity the native range is preserved at its
+            // current partition count and becomes the co-partitioning reference.
+            let unscalable = target > range.max_partition_count();
+            let expected_count = if unscalable {
+                range.partition_count()
+            } else {
+                target
+            };
             for child in plan.children() {
-                if target == range.partition_count() {
+                if target == range.partition_count() || unscalable {
                     let Partitioning::Range(actual) = child.output_partitioning() else {
                         panic!("target {target}: {rendered}");
                     };
@@ -2437,9 +2442,8 @@ async fn range_hash_join_scaling_preserves_rows() -> Result<()> {
                         range.scale(expected_count).unwrap().split_points()
                     );
                 } else {
-                    // No native reference exists at this count. Both sides use
-                    // hash partitioning; above sample capacity, range scaling
-                    // is unavailable as well.
+                    // No native reference exists at this count, so both sides
+                    // use hash partitioning.
                     let Partitioning::Hash(_, actual_count) = child.output_partitioning()
                     else {
                         panic!("target {target}: {rendered}");

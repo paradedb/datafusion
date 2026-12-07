@@ -1106,6 +1106,10 @@ struct RepartitionRequirementStatus {
 
 /// Per-child state while enforcing a parent's distribution requirements.
 struct DistributionChildState {
+    /// This child already satisfies its key requirement with a range layout,
+    /// but its samples cannot support `target_partitions`. It is kept at its
+    /// current partition count instead of being replaced by a key repartition.
+    preserved_unscalable_range: bool,
     context: DistributionContext,
     required_input_ordering: Option<OrderingRequirements>,
     maintains_input_order: bool,
@@ -1315,52 +1319,71 @@ fn enforce_distribution_relationships(
             }
         }
 
-        let best_satisfied_child: Option<(usize, Partitioning)> =
-            match satisfied_children.len() {
-                0 => None,
-                1 => satisfied_children
-                    .into_iter()
-                    .next()
-                    .map(|(i, p, _)| (i, p)),
-                _ => {
-                    // Prefer native partitioned children over newly repartitioned ones
-                    let native_children: Vec<_> = satisfied_children
-                        .iter()
-                        .filter(|(_, _, is_native)| *is_native)
-                        .collect();
-                    if native_children.len() == 1 {
-                        let (i, p, _) = native_children[0];
-                        Some((*i, p.clone()))
+        let best_satisfied_child: Option<(usize, Partitioning)> = match satisfied_children
+            .len()
+        {
+            0 => None,
+            1 => satisfied_children
+                .into_iter()
+                .next()
+                .map(|(i, p, _)| (i, p)),
+            _ => {
+                // Prefer native partitioned children over newly repartitioned ones
+                let native_children: Vec<_> = satisfied_children
+                    .iter()
+                    .filter(|(_, _, is_native)| *is_native)
+                    .collect();
+                if native_children.len() == 1 {
+                    let (i, p, _) = native_children[0];
+                    Some((*i, p.clone()))
+                } else {
+                    let pool = if !native_children.is_empty() {
+                        native_children
                     } else {
-                        let pool = if !native_children.is_empty() {
-                            native_children
-                        } else {
-                            satisfied_children.iter().collect()
-                        };
-                        let candidates: Vec<_> = pool
-                            .into_iter()
-                            .map(|(idx, part, _)| {
-                                let plan = &children[*idx].context.plan;
-                                let size = PlanSize::from_plan(plan, stats_ctx);
-                                (size, *idx, part.clone())
-                            })
-                            .collect();
+                        satisfied_children.iter().collect()
+                    };
+                    let candidates: Vec<_> = pool
+                        .into_iter()
+                        .map(|(idx, part, _)| {
+                            let plan = &children[*idx].context.plan;
+                            let size = PlanSize::from_plan(plan, stats_ctx);
+                            (size, *idx, part.clone())
+                        })
+                        .collect();
 
-                        // Prefer a unique, strictly larger winner (`size_a > size_b`).
-                        // Otherwise, fall back to standard distribution rather
-                        // than choosing an arbitrary reference.
-                        candidates
-                            .iter()
-                            .find(|(size_a, idx_a, _)| {
-                                size_a.is_known()
-                                    && candidates.iter().all(|(size_b, idx_b, _)| {
-                                        idx_a == idx_b || size_a > size_b
+                    // Prefer a unique, strictly larger winner (`size_a > size_b`).
+                    // Otherwise avoid arbitrary tie-breaking, except for the
+                    // preserved-range case below.
+                    candidates
+                        .iter()
+                        .find(|(size_a, idx_a, _)| {
+                            size_a.is_known()
+                                && candidates.iter().all(|(size_b, idx_b, _)| {
+                                    idx_a == idx_b || size_a > size_b
+                                })
+                        })
+                        .or_else(|| {
+                            // Keeping an unscalable range can introduce a new tie.
+                            // Preserve the previously sole native reference when
+                            // it already provides the requested parallelism.
+                            candidates.iter().find(|(_, idx, partitioning)| {
+                                matches!(partitioning, Partitioning::Range(_))
+                                    && !children[*idx]
+                                        .context
+                                        .plan
+                                        .is::<RepartitionExec>()
+                                    && partitioning.partition_count() >= target_partitions
+                                    && candidates.iter().all(|(_, other_idx, _)| {
+                                        idx == other_idx
+                                            || children[*other_idx]
+                                                .preserved_unscalable_range
                                     })
                             })
-                            .map(|(_, idx, part)| (*idx, part.clone()))
-                    }
+                        })
+                        .map(|(_, idx, part)| (*idx, part.clone()))
                 }
-            };
+            }
+        };
 
         // Validate that best_satisfied_child can be adapted across all unsatisfied children in the group
         let best_satisfied_child =
@@ -1464,6 +1487,7 @@ fn enforce_distribution_relationships(
             let plan = Arc::new(repartition) as _;
             children[child_idx].context =
                 DistributionContext::new(plan, true, vec![original_child]);
+            children[child_idx].preserved_unscalable_range = false;
             repartitioned_for_relationship[child_idx] = true;
             changed = true;
         }
@@ -1717,6 +1741,7 @@ pub fn ensure_distribution_with_stats(
                 child.plan = new_child;
             }
 
+            let mut preserved_unscalable_range = false;
             // Satisfy the distribution requirement if it is unmet.
             match &requirement {
                 Distribution::SinglePartition => {
@@ -1767,6 +1792,9 @@ pub fn ensure_distribution_with_stats(
                     if should_add_repartition {
                         let partitioning = match child.plan.output_partitioning() {
                             Partitioning::Range(range) if partitioning_satisfied => {
+                                // A satisfying range layout remains useful to the
+                                // co-partitioning pass even when its samples cannot
+                                // support the preferred degree of parallelism.
                                 match range.scale(target_partitions) {
                                     Some(range) => {
                                         let scaled = Partitioning::Range(range);
@@ -1780,24 +1808,29 @@ pub fn ensure_distribution_with_stats(
                                             )
                                             .is_satisfied()
                                         {
-                                            scaled
+                                            Some(scaled)
                                         } else {
-                                            requirement
-                                                .clone()
-                                                .create_partitioning(target_partitions)
+                                            Some(
+                                                requirement.clone().create_partitioning(
+                                                    target_partitions,
+                                                ),
+                                            )
                                         }
                                     }
-                                    // Insufficient samples are expected. Preserve
-                                    // main's policy by falling back to key
-                                    // repartitioning at the requested parallelism.
-                                    None => requirement
-                                        .clone()
-                                        .create_partitioning(target_partitions),
+                                    // Insufficient samples: keep the satisfying range
+                                    // at its current, lower partition count rather
+                                    // than replacing it with a key repartition.
+                                    None => {
+                                        preserved_unscalable_range = true;
+                                        None
+                                    }
                                 }
                             }
-                            _ => {
-                                requirement.clone().create_partitioning(target_partitions)
-                            }
+                            _ => Some(
+                                requirement
+                                    .clone()
+                                    .create_partitioning(target_partitions),
+                            ),
                         };
                         // When there is an existing ordering, we preserve ordering during
                         // repartition. This will be rolled back in the future if any of the
@@ -1806,13 +1839,15 @@ pub fn ensure_distribution_with_stats(
                         //   requirements.
                         // - Usage of order preserving variants is not desirable (per the flag
                         //   `config.optimizer.prefer_existing_sort`).
-                        let repartition = RepartitionExec::try_new(
-                            Arc::clone(&child.plan),
-                            partitioning,
-                        )?
-                        .with_preserve_order();
-                        let plan = Arc::new(repartition) as _;
-                        child = DistributionContext::new(plan, true, vec![child]);
+                        if let Some(partitioning) = partitioning {
+                            let repartition = RepartitionExec::try_new(
+                                Arc::clone(&child.plan),
+                                partitioning,
+                            )?
+                            .with_preserve_order();
+                            let plan = Arc::new(repartition) as _;
+                            child = DistributionContext::new(plan, true, vec![child]);
+                        }
                     }
                 }
                 Distribution::UnspecifiedDistribution => {
@@ -1825,6 +1860,7 @@ pub fn ensure_distribution_with_stats(
             }
 
             Ok(DistributionChildState {
+                preserved_unscalable_range,
                 context: child,
                 required_input_ordering,
                 maintains_input_order: maintains,
@@ -1849,6 +1885,7 @@ pub fn ensure_distribution_with_stats(
         .into_iter()
         .map(
             |DistributionChildState {
+                 preserved_unscalable_range: _,
                  mut context,
                  required_input_ordering,
                  maintains_input_order,
