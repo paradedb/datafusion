@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::mem::size_of;
 use std::sync::{Arc, OnceLock};
@@ -14,7 +14,7 @@ use crate::execution_plan::{
 };
 use crate::filter_pushdown::{
     ChildFilterDescription, ChildPushdownResult, FilterDescription, FilterPushdownPhase,
-    FilterPushdownPropagation, PushedDownPredicate,
+    FilterPushdownPropagation, FilterRemapper, PushedDownPredicate,
 };
 use crate::joins::Map;
 use crate::joins::array_map::ArrayMap;
@@ -72,18 +72,21 @@ use datafusion_common::utils::memory::{
     RecordBatchMemoryCounter, estimate_memory_size, get_record_batch_memory_size,
 };
 use datafusion_common::{
-    JoinSide, JoinType, NullEquality, Result, assert_or_internal_err, internal_err,
-    plan_err, project_schema,
+    JoinSide, JoinType, NullEquality, Result, ScalarValue, assert_or_internal_err,
+    internal_err, plan_err, project_schema,
 };
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
-use datafusion_expr::Accumulator;
+use datafusion_expr::{Accumulator, Operator};
 use datafusion_functions_aggregate_common::min_max::{MaxAccumulator, MinAccumulator};
 use datafusion_physical_expr::equivalence::{
     ProjectionMapping, join_equivalence_properties,
 };
-use datafusion_physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, lit};
+use datafusion_physical_expr::expressions::{
+    BinaryExpr, Column, DynamicFilterPhysicalExpr, Literal, lit,
+};
 use datafusion_physical_expr::projection::{ProjectionRef, combine_projections};
+use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::{PhysicalExpr, PhysicalExprRef};
 
 use datafusion_common::hash_utils::RandomState;
@@ -1045,26 +1048,22 @@ impl HashJoinExec {
         (to_right, to_left)
     }
 
-    fn allow_join_dynamic_filter_pushdown(&self, config: &ConfigOptions) -> bool {
-        let (_, probe_preserved) = self.join_type.on_lr_is_preserved();
-        if !probe_preserved || !config.optimizer.enable_join_dynamic_filter_pushdown {
-            return false;
-        }
+    pub(crate) fn lr_is_preserved(join_type: JoinType) -> (bool, bool) {
+        lr_is_preserved(join_type)
+    }
 
-        // Null-aware joins tolerate probe pruning only while the build side
-        // has no NULL keys (the pushed filter keeps NULL-valued probe rows via
-        // the `IS NULL` escape in `preserve_probe_nulls`, but prunes others):
-        // - LeftAnti emits a build-side NULL only when the probe is truly
-        //   empty, and pruning every probe row would surface that NULL wrongly.
-        // - Null-aware LeftMark marks a NULL-valued build row UNKNOWN when any
-        //   probe row shares its correlation scope, and a pruned probe row
-        //   would be missed by that scan.
-        // NOT NULL build keys rule out both, so the filter stays there.
-        if self.null_aware
-            && self.on.iter().any(|(build_key, _)| {
-                build_key.nullable(&self.left.schema()).unwrap_or(true)
-            })
-        {
+    pub(crate) fn output_column_indices(&self) -> Vec<ColumnIndex> {
+        match self.projection.as_ref() {
+            Some(projection) => projection
+                .iter()
+                .map(|i| self.column_indices[*i].clone())
+                .collect(),
+            None => self.column_indices.clone(),
+        }
+    }
+
+    fn allow_dynamic_filter_pushdown_common(&self, config: &ConfigOptions) -> bool {
+        if !config.optimizer.enable_join_dynamic_filter_pushdown {
             return false;
         }
 
@@ -1093,6 +1092,41 @@ impl HashJoinExec {
         }
 
         true
+    }
+
+    fn allow_join_dynamic_filter_pushdown(&self, config: &ConfigOptions) -> bool {
+        let (_, probe_preserved) = self.join_type.on_lr_is_preserved();
+        if !probe_preserved {
+            return false;
+        }
+
+        // Null-aware joins tolerate probe pruning only while the build side
+        // has no NULL keys (the pushed filter keeps NULL-valued probe rows via
+        // the `IS NULL` escape in `preserve_probe_nulls`, but prunes others):
+        // - LeftAnti emits a build-side NULL only when the probe is truly
+        //   empty, and pruning every probe row would surface that NULL wrongly.
+        // - Null-aware LeftMark marks a NULL-valued build row UNKNOWN when any
+        //   probe row shares its correlation scope, and a pruned probe row
+        //   would be missed by that scan.
+        // NOT NULL build keys rule out both, so the filter stays there.
+        if self.null_aware
+            && self.on.iter().any(|(build_key, _)| {
+                build_key.nullable(&self.left.schema()).unwrap_or(true)
+            })
+        {
+            return false;
+        }
+
+        self.allow_dynamic_filter_pushdown_common(config)
+    }
+
+    /// Whether this `RightMark` join may rewrite a parent filter over its mark
+    /// column into a probe-side dynamic filter predicate (e.g. `p OR mark`
+    /// rewritten to `p OR DynamicFilter(probe_key IN build_keys)`).
+    fn allow_right_mark_dynamic_filter_pushdown(&self, config: &ConfigOptions) -> bool {
+        self.join_type == JoinType::RightMark
+            && !self.null_aware
+            && self.allow_dynamic_filter_pushdown_common(config)
     }
 
     fn has_partitioned_dynamic_filter_routing(&self) -> bool {
@@ -1689,8 +1723,11 @@ impl ExecutionPlan for HashJoinExec {
              consider using CoalescePartitionsExec or the EnforceDistribution rule"
         );
 
-        let enable_dynamic_filter_pushdown = self
+        let enable_dynamic_filter_pushdown = (self
             .allow_join_dynamic_filter_pushdown(context.session_config().options())
+            || self.allow_right_mark_dynamic_filter_pushdown(
+                context.session_config().options(),
+            ))
             && self.dynamic_filter.is_some();
 
         let join_metrics = BuildProbeJoinMetrics::new(partition, &self.metrics);
@@ -1963,13 +2000,7 @@ impl ExecutionPlan for HashJoinExec {
 
         // Map each output position to its input position, accounting for the
         // join's projection.
-        let column_indices: Vec<ColumnIndex> = match self.projection.as_ref() {
-            Some(projection) => projection
-                .iter()
-                .map(|i| self.column_indices[*i].clone())
-                .collect(),
-            None => self.column_indices.clone(),
-        };
+        let column_indices = self.output_column_indices();
 
         let (mut left_mapping, mut right_mapping) = (HashMap::new(), HashMap::new());
         for (output_idx, ci) in column_indices.iter().enumerate() {
@@ -2016,8 +2047,12 @@ impl ExecutionPlan for HashJoinExec {
 
         let left_child =
             describe_child(left_preserved, left_mapping, &to_left, self.left())?;
-        let mut right_child =
-            describe_child(right_preserved, right_mapping, &to_right, self.right())?;
+        let mut right_child = describe_child(
+            right_preserved,
+            right_mapping.clone(),
+            &to_right,
+            self.right(),
+        )?;
 
         // Add dynamic filters in Post phase if enabled. Skip when this join
         // already carries a dynamic filter from a previous pass — the shared
@@ -2025,13 +2060,34 @@ impl ExecutionPlan for HashJoinExec {
         // scan's predicate, and re-creating it would AND a fresh duplicate
         // onto every Post-phase invocation (apache/datafusion-ballista#1359
         // surfaces this in AQE replan loops).
-        if phase == FilterPushdownPhase::Post
-            && self.dynamic_filter.is_none()
-            && self.allow_join_dynamic_filter_pushdown(config)
-        {
-            // Add actual dynamic filter to right side (probe side)
-            let dynamic_filter = Self::create_dynamic_filter(&self.on);
-            right_child = right_child.with_self_filter(dynamic_filter);
+        if phase == FilterPushdownPhase::Post && self.dynamic_filter.is_none() {
+            if self.allow_join_dynamic_filter_pushdown(config) {
+                // Add actual dynamic filter to right side (probe side)
+                let dynamic_filter = Self::create_dynamic_filter(&self.on);
+                right_child = right_child.with_self_filter(dynamic_filter);
+            } else if self.allow_right_mark_dynamic_filter_pushdown(config)
+                && let Some(mark_output_idx) = column_indices
+                    .iter()
+                    .position(|ci| ci.side == JoinSide::None)
+            {
+                let remapper = FilterRemapper::with_column_mapping(
+                    Arc::clone(&self.right.schema()),
+                    right_mapping,
+                );
+                let mut dynamic_filter: Option<Arc<DynamicFilterPhysicalExpr>> = None;
+                for parent_filter in &parent_filters {
+                    let df = dynamic_filter
+                        .get_or_insert_with(|| Self::create_dynamic_filter(&self.on));
+                    if let Some(rewritten) = rewrite_right_mark_parent_filter(
+                        parent_filter,
+                        mark_output_idx,
+                        &remapper,
+                        df,
+                    )? {
+                        right_child = right_child.with_self_filter(rewritten);
+                    }
+                }
+            }
         }
 
         Ok(FilterDescription::new()
@@ -2048,42 +2104,71 @@ impl ExecutionPlan for HashJoinExec {
         let mut result = FilterPushdownPropagation::if_any(child_pushdown_result.clone());
         assert_eq!(child_pushdown_result.self_filters.len(), 2); // Should always be 2, we have 2 children
         let right_child_self_filters = &child_pushdown_result.self_filters[1]; // We only push down filters to the right child
-        // We expect 0 or 1 self filters
-        if let Some(filter) = right_child_self_filters.first() {
-            let predicate = Arc::clone(&filter.predicate);
-            if let Ok(dynamic_filter) =
-                Arc::downcast::<DynamicFilterPhysicalExpr>(predicate)
-            {
-                // Note that we don't check `PushedDownPredicate::discriminant`: a node
-                // that replies `PushedDown::No` may still retain the filter for
-                // statistics pruning, so the reply does not tell us whether anyone will
-                // actually read the filter. Instead we look for a consumer holding the
-                // expression in the probe subtree.
-                //
-                // `self` here is the join with its post-pushdown children, so anything
-                // that accepted the filter is already wired into `self.right`. Searching
-                // from `self` would always find the producer expression pushed by this
-                // join. This is the last chance to make the decision: the Post-phase
-                // `FilterPushdown` rule is the final rule that mutates the plan.
-                let has_consumer = dynamic_filter
-                    .expression_id()
-                    .map(|id| plan_contains_expression_id(&self.right, id))
-                    .transpose()?
-                    .unwrap_or(false);
-                if has_consumer {
-                    // Our self filter reached a consumer: rebuild the node holding onto
-                    // the dynamic filter so that `execute` populates it from the build
-                    // side. If it did not, we leave `dynamic_filter` as `None` and skip
-                    // the (not cheap) bounds accumulation entirely.
-                    let new_node = self
-                        .builder()
-                        .with_dynamic_filter(Some(HashJoinExecDynamicFilter {
-                            filter: dynamic_filter,
-                            build_accumulator: OnceLock::new(),
-                        }))
-                        .build_exec()?;
-                    result = result.with_updated_node(new_node);
+        // Locate the DynamicFilterPhysicalExpr newly minted by this join (if any).
+        // For Inner/Semi/Left joins it is the entire self-filter; for RightMark
+        // joins it is embedded inside the rewritten parent filter(s) and must be
+        // distinguished from dynamic filters already carried in `parent_filters`
+        // from outer joins.
+        let mut parent_df_ids = HashSet::new();
+        for parent_filter in &child_pushdown_result.parent_filters {
+            parent_filter.filter.apply(|expr| {
+                if let Some(df) = expr.downcast_ref::<DynamicFilterPhysicalExpr>()
+                    && let Some(id) = df.expression_id()
+                {
+                    parent_df_ids.insert(id);
                 }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+        }
+        let mut minted_dynamic_filter: Option<Arc<DynamicFilterPhysicalExpr>> = None;
+        for filter in right_child_self_filters {
+            filter.predicate.apply(|expr| {
+                if let Some(df) = expr.downcast_ref::<DynamicFilterPhysicalExpr>()
+                    && df
+                        .expression_id()
+                        .is_some_and(|id| !parent_df_ids.contains(&id))
+                {
+                    let predicate = Arc::clone(expr);
+                    minted_dynamic_filter =
+                        Arc::downcast::<DynamicFilterPhysicalExpr>(predicate).ok();
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            if minted_dynamic_filter.is_some() {
+                break;
+            }
+        }
+        if let Some(dynamic_filter) = minted_dynamic_filter {
+            // Note that we don't check `PushedDownPredicate::discriminant`: a node
+            // that replies `PushedDown::No` may still retain the filter for
+            // statistics pruning, so the reply does not tell us whether anyone will
+            // actually read the filter. Instead we look for a consumer holding the
+            // expression in the probe subtree.
+            //
+            // `self` here is the join with its post-pushdown children, so anything
+            // that accepted the filter is already wired into `self.right`. Searching
+            // from `self` would always find the producer expression pushed by this
+            // join. This is the last chance to make the decision: the Post-phase
+            // `FilterPushdown` rule is the final rule that mutates the plan.
+            let has_consumer = dynamic_filter
+                .expression_id()
+                .map(|id| plan_contains_expression_id(&self.right, id))
+                .transpose()?
+                .unwrap_or(false);
+            if has_consumer {
+                // Our self filter reached a consumer: rebuild the node holding onto
+                // the dynamic filter so that `execute` populates it from the build
+                // side. If it did not, we leave `dynamic_filter` as `None` and skip
+                // the (not cheap) bounds accumulation entirely.
+                let new_node = self
+                    .builder()
+                    .with_dynamic_filter(Some(HashJoinExecDynamicFilter {
+                        filter: dynamic_filter,
+                        build_accumulator: OnceLock::new(),
+                    }))
+                    .build_exec()?;
+                result = result.with_updated_node(new_node);
             }
         }
         Ok(result)
@@ -2791,12 +2876,128 @@ fn transfer_filter_across_keys(
     Ok(all_keys.then_some(transformed.data))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkSubstitution {
+    Unchanged,
+    Substituted,
+}
+
+fn is_true_literal(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    expr.downcast_ref::<Literal>()
+        .is_some_and(|lit| matches!(lit.value(), ScalarValue::Boolean(Some(true))))
+}
+
+fn is_mark_column(expr: &Arc<dyn PhysicalExpr>, mark_output_idx: usize) -> bool {
+    expr.downcast_ref::<Column>()
+        .is_some_and(|col| col.index() == mark_output_idx)
+}
+
+/// Rewrites a parent filter over a non-null-aware `RightMark` join's mark column
+/// into a sound probe-side predicate by substituting monotone-positive occurrences
+/// of `Column(mark_output_idx)` with `dynamic_filter` and remapping all remaining
+/// columns to the right (probe) child's schema.
+///
+/// Soundness in SQL 3VL (`false < NULL < true`):
+/// For a non-null-aware `RightMark` join, `mark` is always `false` or `true`, and
+/// whenever `mark == true` the probe key matches a build key so `dynamic_filter`
+/// evaluates to `true`. Thus `mark <= dynamic_filter` pointwise (including before
+/// the dynamic filter is populated, when it starts at `true`). Because `AND` and
+/// `OR` are monotonically non-decreasing in `{false < NULL < true}`, restricting
+/// substitution to `Column(mark)` / `Column(mark) = true` combined solely by
+/// `AND` and `OR` guarantees `parent_filter == true => rewritten == true`, so the
+/// probe scan never discards a row that the parent filter would keep.
+fn rewrite_right_mark_parent_filter(
+    expr: &Arc<dyn PhysicalExpr>,
+    mark_output_idx: usize,
+    remapper: &FilterRemapper,
+    dynamic_filter: &Arc<DynamicFilterPhysicalExpr>,
+) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+    match rewrite_right_mark_expr(expr, mark_output_idx, remapper, dynamic_filter)? {
+        Some((rewritten, MarkSubstitution::Substituted)) => Ok(Some(rewritten)),
+        _ => Ok(None),
+    }
+}
+
+fn rewrite_right_mark_expr(
+    expr: &Arc<dyn PhysicalExpr>,
+    mark_output_idx: usize,
+    remapper: &FilterRemapper,
+    dynamic_filter: &Arc<DynamicFilterPhysicalExpr>,
+) -> Result<Option<(Arc<dyn PhysicalExpr>, MarkSubstitution)>> {
+    if is_mark_column(expr, mark_output_idx) {
+        return Ok(Some((
+            Arc::clone(dynamic_filter) as Arc<dyn PhysicalExpr>,
+            MarkSubstitution::Substituted,
+        )));
+    }
+
+    if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
+        if *binary.op() == Operator::Eq
+            && ((is_mark_column(binary.left(), mark_output_idx)
+                && is_true_literal(binary.right()))
+                || (is_true_literal(binary.left())
+                    && is_mark_column(binary.right(), mark_output_idx)))
+        {
+            return Ok(Some((
+                Arc::clone(dynamic_filter) as Arc<dyn PhysicalExpr>,
+                MarkSubstitution::Substituted,
+            )));
+        }
+
+        if matches!(binary.op(), Operator::Or | Operator::And) {
+            let Some((new_left, sub_left)) = rewrite_right_mark_expr(
+                binary.left(),
+                mark_output_idx,
+                remapper,
+                dynamic_filter,
+            )?
+            else {
+                return Ok(None);
+            };
+            let Some((new_right, sub_right)) = rewrite_right_mark_expr(
+                binary.right(),
+                mark_output_idx,
+                remapper,
+                dynamic_filter,
+            )?
+            else {
+                return Ok(None);
+            };
+            let sub = if sub_left == MarkSubstitution::Substituted
+                || sub_right == MarkSubstitution::Substituted
+            {
+                MarkSubstitution::Substituted
+            } else {
+                MarkSubstitution::Unchanged
+            };
+            return Ok(Some((
+                Arc::new(BinaryExpr::new(new_left, *binary.op(), new_right)),
+                sub,
+            )));
+        }
+    }
+
+    // Any remaining reference to the mark column appears in a non-monotone or
+    // unsupported operator (e.g. `NOT mark`, `mark = false`, `IS NULL`), so
+    // refuse to rewrite.
+    if collect_columns(expr)
+        .iter()
+        .any(|col| col.index() == mark_output_idx)
+    {
+        return Ok(None);
+    }
+
+    Ok(remapper
+        .try_remap(expr)?
+        .map(|remapped| (remapped, MarkSubstitution::Unchanged)))
+}
+
 /// Determines which sides of a join are "preserved" for filter pushdown.
 ///
 /// A preserved side means filters on that side's columns can be safely pushed
 /// below the join. This mostly mirrors the logical optimizer's `lr_is_preserved`;
 /// semi joins additionally allow join-key filters on the non-output side.
-fn lr_is_preserved(join_type: JoinType) -> (bool, bool) {
+pub(crate) fn lr_is_preserved(join_type: JoinType) -> (bool, bool) {
     match join_type {
         JoinType::Inner => (true, true),
         JoinType::Left => (true, false),

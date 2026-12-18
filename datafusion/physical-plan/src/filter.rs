@@ -22,6 +22,7 @@ use crate::filter_pushdown::{
     ChildFilterDescription, ChildPushdownResult, FilterDescription, FilterPushdownPhase,
     FilterPushdownPropagation, FilterRemapper, PushedDown,
 };
+use crate::joins::HashJoinExec;
 use crate::limit::LocalLimitExec;
 use crate::metrics::{MetricBuilder, MetricType};
 use crate::projection::{
@@ -44,8 +45,8 @@ use datafusion_common::config::ConfigOptions;
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{
-    DataFusionError, Result, ScalarValue, internal_datafusion_err, internal_err,
-    plan_err, project_schema,
+    DataFusionError, JoinSide, JoinType, Result, ScalarValue, internal_datafusion_err,
+    internal_err, plan_err, project_schema,
 };
 use datafusion_execution::TaskContext;
 use datafusion_expr::Operator;
@@ -796,7 +797,7 @@ impl ExecutionPlan for FilterExec {
         &self,
         phase: FilterPushdownPhase,
         parent_filters: Vec<Arc<dyn PhysicalExpr>>,
-        _config: &ConfigOptions,
+        config: &ConfigOptions,
     ) -> Result<FilterDescription> {
         let mut child = self.parent_filters_for_input(&parent_filters);
         if phase == FilterPushdownPhase::Pre {
@@ -808,6 +809,29 @@ impl ExecutionPlan for FilterExec {
                         .collect(),
                 )
             });
+        } else if phase == FilterPushdownPhase::Post
+            && config.optimizer.enable_join_dynamic_filter_pushdown
+        {
+            // In Post phase, re-push conjuncts that reference a `RightMark`
+            // join's mark column (e.g. `p OR mark`) so that `HashJoinExec` can
+            // substitute the mark column with its probe-side dynamic filter
+            // while keeping this `FilterExec` intact for exact evaluation.
+            let mark_columns = collect_right_mark_output_columns(&self.input);
+            if !mark_columns.is_empty() {
+                let mark_filters: Vec<Arc<dyn PhysicalExpr>> =
+                    split_conjunction(&self.predicate)
+                        .into_iter()
+                        .filter(|conjunct| {
+                            collect_columns(conjunct)
+                                .iter()
+                                .any(|col| mark_columns.contains(&col.index()))
+                        })
+                        .cloned()
+                        .collect();
+                if !mark_filters.is_empty() {
+                    child = child.map(|child| child.with_self_filters(mark_filters));
+                }
+            }
         }
         child.map(|child| FilterDescription::new().with_child(child))
     }
@@ -1102,6 +1126,140 @@ impl EmbeddedProjection for FilterExec {
             .apply_projection(projection)?
             .build()
     }
+}
+
+/// Returns the output column indices of `plan` that trace back to the mark
+/// column (`JoinSide::None`) of a `HashJoinExec` with `JoinType::RightMark`
+/// along filter-preserving paths.
+///
+/// Used by `FilterExec::gather_filters_for_pushdown` in `Post` phase so that
+/// predicates referencing `RightMark` mark columns (such as `p OR mark`) can
+/// reach the join(s) below and be rewritten into probe-side dynamic filters.
+fn collect_right_mark_output_columns(plan: &Arc<dyn ExecutionPlan>) -> HashSet<usize> {
+    if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
+        let column_indices = join.output_column_indices();
+        let (left_preserved, right_preserved) =
+            HashJoinExec::lr_is_preserved(*join.join_type());
+        let left_marks = if left_preserved {
+            collect_right_mark_output_columns(join.left())
+        } else {
+            HashSet::new()
+        };
+        let right_marks = if right_preserved {
+            collect_right_mark_output_columns(join.right())
+        } else {
+            HashSet::new()
+        };
+
+        let mut marks = HashSet::new();
+        for (out_idx, ci) in column_indices.iter().enumerate() {
+            match ci.side {
+                JoinSide::None if *join.join_type() == JoinType::RightMark => {
+                    marks.insert(out_idx);
+                }
+                JoinSide::Left if left_marks.contains(&ci.index) => {
+                    marks.insert(out_idx);
+                }
+                JoinSide::Right if right_marks.contains(&ci.index) => {
+                    marks.insert(out_idx);
+                }
+                _ => {}
+            }
+        }
+        return marks;
+    }
+
+    if let Some(proj) = plan.downcast_ref::<ProjectionExec>() {
+        let child_marks = collect_right_mark_output_columns(proj.input());
+        if child_marks.is_empty() {
+            return HashSet::new();
+        }
+        return proj
+            .expr()
+            .iter()
+            .enumerate()
+            .filter_map(|(out_idx, proj_expr)| {
+                proj_expr
+                    .expr
+                    .downcast_ref::<Column>()
+                    .filter(|col| child_marks.contains(&col.index()))
+                    .map(|_| out_idx)
+            })
+            .collect();
+    }
+
+    if let Some(filter) = plan.downcast_ref::<FilterExec>() {
+        let child_marks = collect_right_mark_output_columns(filter.input());
+        if child_marks.is_empty() {
+            return HashSet::new();
+        }
+        return match filter.projection() {
+            Some(proj) => proj
+                .iter()
+                .enumerate()
+                .filter_map(|(out_idx, &in_idx)| {
+                    child_marks.contains(&in_idx).then_some(out_idx)
+                })
+                .collect(),
+            None => child_marks,
+        };
+    }
+
+    // Walk through schema-preserving or column-subsetting single-child operators
+    // (including built-in pass-throughs like CoalescePartitionsExec / RepartitionExec
+    // as well as custom user-defined ExecutionPlan wrappers).
+    let children = plan.children();
+    if children.len() == 1 {
+        let child = children[0];
+        let child_marks = collect_right_mark_output_columns(child);
+        if child_marks.is_empty() {
+            return HashSet::new();
+        }
+        let plan_schema = plan.schema();
+        let child_schema = child.schema();
+        if plan_schema.fields().len() == child_schema.fields().len() {
+            return child_marks
+                .into_iter()
+                .filter(|&idx| {
+                    let plan_field = plan_schema.field(idx);
+                    let child_field = child_schema.field(idx);
+                    plan_field.name() == child_field.name()
+                        && plan_field.data_type() == child_field.data_type()
+                })
+                .collect();
+        }
+        if plan_schema.fields().len() < child_schema.fields().len() {
+            let mut marks = HashSet::new();
+            for in_idx in child_marks {
+                let child_field = child_schema.field(in_idx);
+                let name = child_field.name();
+                let child_count = child_schema
+                    .fields()
+                    .iter()
+                    .filter(|f| f.name() == name)
+                    .count();
+                if child_count != 1 {
+                    continue;
+                }
+                let mut matching_out = plan_schema
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| {
+                        f.name() == name && f.data_type() == child_field.data_type()
+                    })
+                    .map(|(out_idx, _)| out_idx);
+                if let Some(out_idx) = matching_out.next()
+                    && matching_out.next().is_none()
+                {
+                    marks.insert(out_idx);
+                }
+            }
+            return marks;
+        }
+    }
+
+    HashSet::new()
 }
 
 /// The most rows a filter can match, when it restricts a column holding each value
