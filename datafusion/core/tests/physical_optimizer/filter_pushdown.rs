@@ -5135,3 +5135,647 @@ fn post_phase_is_idempotent_on_hash_join() {
         "second invocation of FilterPushdown::new_post_optimization mutated the plan",
     );
 }
+
+#[tokio::test]
+async fn test_right_mark_disjunctive_dynamic_filter_pushdown() {
+    use datafusion_common::{JoinSide, NullEquality};
+    use datafusion_physical_expr::expressions::{IsNullExpr, NotExpr, lit};
+    use datafusion_physical_plan::filter::FilterExecBuilder;
+    use datafusion_physical_plan::get_plan_string;
+    use datafusion_physical_plan::joins::utils::{ColumnIndex, JoinFilter};
+    use datafusion_physical_plan::projection::ProjectionExpr;
+
+    let probe_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("c_id", DataType::Int32, true),
+        Field::new("o_id", DataType::Int32, true),
+        Field::new("j_match", DataType::Boolean, false),
+    ]));
+    // 6 probe rows:
+    //   id=1: j_match=true,  c_id=NULL, o_id=NULL  (matches j only, NULL FKs)
+    //   id=2: j_match=false, c_id=10,   o_id=999   (matches c only)
+    //   id=3: j_match=false, c_id=999,  o_id=20    (matches o only)
+    //   id=4: j_match=true,  c_id=10,   o_id=20    (matches all)
+    //   id=5: j_match=false, c_id=999,  o_id=999   (matches none -> pruned)
+    //   id=6: j_match=false, c_id=NULL, o_id=999   (NULL c_id, j_match=false;
+    //                                                pruned under NullEqualsNothing,
+    //                                                kept under NullEqualsNull w/ NULL build key)
+    let probe_batch = record_batch!(
+        ("id", Int32, [1, 2, 3, 4, 5, 6]),
+        (
+            "c_id",
+            Int32,
+            [None, Some(10), Some(999), Some(10), Some(999), None]
+        ),
+        (
+            "o_id",
+            Int32,
+            [None, Some(999), Some(20), Some(20), Some(999), Some(999)]
+        ),
+        ("j_match", Boolean, [true, false, false, true, false, false])
+    )
+    .unwrap();
+
+    let build_schema =
+        Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, true)]));
+    let c_batch = record_batch!(("k", Int32, [Some(10)])).unwrap();
+    let c_with_null_batch = record_batch!(("k", Int32, [Some(10), None])).unwrap();
+    let o_batch = record_batch!(("k", Int32, [Some(20)])).unwrap();
+    let empty_batch = RecordBatch::new_empty(Arc::clone(&build_schema));
+
+    let mut config = ConfigOptions::default();
+    config.execution.parquet.pushdown_filters = true;
+    config.optimizer.enable_join_dynamic_filter_pushdown = true;
+
+    let make_probe_scan = || {
+        TestScanBuilder::new(Arc::clone(&probe_schema))
+            .with_support(true)
+            .with_batches(vec![probe_batch.clone()])
+            .build()
+    };
+    let make_build_scan = |batch: RecordBatch| {
+        TestScanBuilder::new(Arc::clone(&build_schema))
+            .with_support(true)
+            .with_batches(vec![batch])
+            .build()
+    };
+    let make_right_mark = |left: Arc<dyn ExecutionPlan>,
+                           right: Arc<dyn ExecutionPlan>,
+                           right_key: &str,
+                           projection: Option<Vec<usize>>,
+                           mode: PartitionMode,
+                           null_equality: NullEquality| {
+        let left_schema = left.schema();
+        let right_schema = right.schema();
+        Arc::new(
+            HashJoinExec::try_new(
+                left,
+                right,
+                vec![(
+                    col("k", &left_schema).unwrap(),
+                    col(right_key, &right_schema).unwrap(),
+                )],
+                None,
+                &JoinType::RightMark,
+                projection,
+                mode,
+                null_equality,
+                false,
+            )
+            .unwrap(),
+        )
+    };
+    let probe_scan_rows = |plan: &Arc<dyn ExecutionPlan>| -> Option<usize> {
+        let mut scan_rows = None;
+        plan.apply(|p| {
+            if let Some(ds) = p.downcast_ref::<DataSourceExec>()
+                && ds.schema().field_with_name("j_match").is_ok()
+            {
+                scan_rows = ds.metrics().and_then(|m| m.output_rows());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        scan_rows
+    };
+    let count_joins_with_df = |plan: &Arc<dyn ExecutionPlan>| -> usize {
+        let mut count = 0usize;
+        plan.apply(|p| {
+            if let Some(hj) = p.downcast_ref::<HashJoinExec>()
+                && !hj.dynamic_expressions_produced().is_empty()
+            {
+                count += 1;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        count
+    };
+    let assert_post_idempotent = |plan: &Arc<dyn ExecutionPlan>, cfg: &ConfigOptions| {
+        let rule = FilterPushdown::new_post_optimization();
+        let once = rule.optimize(Arc::clone(plan), cfg).unwrap();
+        let twice = rule.optimize(Arc::clone(&once), cfg).unwrap();
+        assert_eq!(get_plan_string(&once), get_plan_string(&twice));
+    };
+
+    // 1. Single RightMark join (CollectLeft) + FilterExec(j_match OR mark)
+    {
+        let join = make_right_mark(
+            make_build_scan(c_batch.clone()),
+            make_probe_scan(),
+            "c_id",
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+        );
+        let join_schema = join.schema();
+        let pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            col("j_match", &join_schema).unwrap(),
+            Operator::Or,
+            col("mark", &join_schema).unwrap(),
+        ));
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(pred, join).unwrap());
+
+        assert_post_idempotent(&plan, &config);
+        let (optimized, batches) =
+            optimize_and_collect_pushdown_plan(plan, config.clone()).await;
+        // Probe scan sees only the 3 surviving rows (id=1, 2, 4); id=3, 5, 6 are pruned.
+        assert_eq!(count_joins_with_df(&optimized), 1);
+        assert_eq!(probe_scan_rows(&optimized), Some(3));
+        assert_batches_sorted_eq!(
+            [
+                "+----+------+------+---------+-------+",
+                "| id | c_id | o_id | j_match | mark  |",
+                "+----+------+------+---------+-------+",
+                "| 1  |      |      | true    | false |",
+                "| 2  | 10   | 999  | false   | true  |",
+                "| 4  | 10   | 20   | true    | true  |",
+                "+----+------+------+---------+-------+",
+            ],
+            &batches
+        );
+    }
+
+    // 2. Empty build side updates CollectLeft dynamic filter to `false`, pruning
+    //    probe scan to only the `j_match = true` rows (id=1, 4).
+    {
+        let join = make_right_mark(
+            make_build_scan(empty_batch.clone()),
+            make_probe_scan(),
+            "c_id",
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+        );
+        let join_schema = join.schema();
+        let pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            col("j_match", &join_schema).unwrap(),
+            Operator::Or,
+            Arc::new(BinaryExpr::new(
+                col("mark", &join_schema).unwrap(),
+                Operator::Eq,
+                lit(true),
+            )),
+        ));
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(pred, join).unwrap());
+        let (optimized, batches) =
+            optimize_and_collect_pushdown_plan(plan, config.clone()).await;
+        assert_eq!(probe_scan_rows(&optimized), Some(2));
+        assert_batches_sorted_eq!(
+            [
+                "+----+------+------+---------+-------+",
+                "| id | c_id | o_id | j_match | mark  |",
+                "+----+------+------+---------+-------+",
+                "| 1  |      |      | true    | false |",
+                "| 4  | 10   | 20   | true    | false |",
+                "+----+------+------+---------+-------+",
+            ],
+            &batches
+        );
+    }
+
+    // 3. Chained two RightMark joins through mark-rename ProjectionExecs:
+    //    FilterExec(j_match OR mark_c OR mark_o) pushes BOTH dynamic filters to probe_scan.
+    {
+        let join_c = make_right_mark(
+            make_build_scan(c_batch.clone()),
+            make_probe_scan(),
+            "c_id",
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+        );
+        let join_c_schema = join_c.schema();
+        let proj_c = Arc::new(
+            ProjectionExec::try_new(
+                vec![
+                    ProjectionExpr::new(col("id", &join_c_schema).unwrap(), "id"),
+                    ProjectionExpr::new(col("c_id", &join_c_schema).unwrap(), "c_id"),
+                    ProjectionExpr::new(col("o_id", &join_c_schema).unwrap(), "o_id"),
+                    ProjectionExpr::new(
+                        col("j_match", &join_c_schema).unwrap(),
+                        "j_match",
+                    ),
+                    ProjectionExpr::new(col("mark", &join_c_schema).unwrap(), "mark_c"),
+                ],
+                join_c,
+            )
+            .unwrap(),
+        );
+        let join_o = make_right_mark(
+            make_build_scan(o_batch.clone()),
+            proj_c,
+            "o_id",
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+        );
+        let join_o_schema = join_o.schema();
+        let proj_o = Arc::new(
+            ProjectionExec::try_new(
+                vec![
+                    ProjectionExpr::new(col("id", &join_o_schema).unwrap(), "id"),
+                    ProjectionExpr::new(col("c_id", &join_o_schema).unwrap(), "c_id"),
+                    ProjectionExpr::new(col("o_id", &join_o_schema).unwrap(), "o_id"),
+                    ProjectionExpr::new(
+                        col("j_match", &join_o_schema).unwrap(),
+                        "j_match",
+                    ),
+                    ProjectionExpr::new(col("mark_c", &join_o_schema).unwrap(), "mark_c"),
+                    ProjectionExpr::new(col("mark", &join_o_schema).unwrap(), "mark_o"),
+                ],
+                join_o,
+            )
+            .unwrap(),
+        );
+        let proj_o_schema = proj_o.schema();
+        let pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                col("j_match", &proj_o_schema).unwrap(),
+                Operator::Or,
+                col("mark_c", &proj_o_schema).unwrap(),
+            )),
+            Operator::Or,
+            col("mark_o", &proj_o_schema).unwrap(),
+        ));
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(pred, proj_o).unwrap());
+
+        assert_post_idempotent(&plan, &config);
+        let (optimized, batches) =
+            optimize_and_collect_pushdown_plan(plan, config.clone()).await;
+
+        assert_eq!(
+            count_joins_with_df(&optimized),
+            2,
+            "both chained RightMark joins must attach dynamic filters"
+        );
+        // Rows id=5 and id=6 are pruned; rows 1, 2, 3, 4 survive.
+        assert_eq!(probe_scan_rows(&optimized), Some(4));
+        assert_batches_sorted_eq!(
+            [
+                "+----+------+------+---------+--------+--------+",
+                "| id | c_id | o_id | j_match | mark_c | mark_o |",
+                "+----+------+------+---------+--------+--------+",
+                "| 1  |      |      | true    | false  | false  |",
+                "| 2  | 10   | 999  | false   | true   | false  |",
+                "| 3  | 999  | 20   | false   | false  | true   |",
+                "| 4  | 10   | 20   | true    | true   | true   |",
+                "+----+------+------+---------+--------+--------+",
+            ],
+            &batches
+        );
+    }
+
+    // 4. Non-monotone filters (`NOT mark`, `mark = false`, `mark IS NULL`) must NOT push.
+    for make_mark_arm in [
+        (|m| Arc::new(NotExpr::new(m)) as Arc<dyn PhysicalExpr>)
+            as fn(Arc<dyn PhysicalExpr>) -> Arc<dyn PhysicalExpr>,
+        |m| Arc::new(BinaryExpr::new(m, Operator::Eq, lit(false))),
+        |m| Arc::new(IsNullExpr::new(m)),
+    ] {
+        let join = make_right_mark(
+            make_build_scan(c_batch.clone()),
+            make_probe_scan(),
+            "c_id",
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+        );
+        let join_schema = join.schema();
+        let pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            col("j_match", &join_schema).unwrap(),
+            Operator::Or,
+            make_mark_arm(col("mark", &join_schema).unwrap()),
+        ));
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(pred, join).unwrap());
+        let (optimized, _batches) =
+            optimize_and_collect_pushdown_plan(plan, config.clone()).await;
+        assert_eq!(
+            count_joins_with_df(&optimized),
+            0,
+            "non-monotone mark predicate must not push a dynamic filter"
+        );
+    }
+
+    // 5. PartitionMode::Partitioned (hash-repartitioned) pushes dynamic filter through
+    //    RepartitionExec and prunes probe scan.
+    {
+        let left = Arc::new(
+            RepartitionExec::try_new(
+                make_build_scan(c_batch.clone()),
+                Partitioning::Hash(vec![col("k", &build_schema).unwrap()], 2),
+            )
+            .unwrap(),
+        );
+        let right = Arc::new(
+            RepartitionExec::try_new(
+                make_probe_scan(),
+                Partitioning::Hash(vec![col("c_id", &probe_schema).unwrap()], 2),
+            )
+            .unwrap(),
+        );
+        let join = make_right_mark(
+            left,
+            right,
+            "c_id",
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+        );
+        let join_schema = join.schema();
+        let pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            col("j_match", &join_schema).unwrap(),
+            Operator::Or,
+            col("mark", &join_schema).unwrap(),
+        ));
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(pred, join).unwrap());
+        let (optimized, batches) =
+            optimize_and_collect_pushdown_plan(plan, config.clone()).await;
+        assert_eq!(count_joins_with_df(&optimized), 1);
+        assert_eq!(probe_scan_rows(&optimized), Some(3));
+        assert_batches_sorted_eq!(
+            [
+                "+----+------+------+---------+-------+",
+                "| id | c_id | o_id | j_match | mark  |",
+                "+----+------+------+---------+-------+",
+                "| 1  |      |      | true    | false |",
+                "| 2  | 10   | 999  | false   | true  |",
+                "| 4  | 10   | 20   | true    | true  |",
+                "+----+------+------+---------+-------+",
+            ],
+            &batches
+        );
+    }
+
+    // 6. NullEquality::NullEqualsNull with a NULL build key preserves NULL probe keys
+    //    (id=6 has j_match=false and c_id=NULL -> must NOT be pruned).
+    {
+        let join = make_right_mark(
+            make_build_scan(c_with_null_batch),
+            make_probe_scan(),
+            "c_id",
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNull,
+        );
+        let join_schema = join.schema();
+        let pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            col("j_match", &join_schema).unwrap(),
+            Operator::Or,
+            col("mark", &join_schema).unwrap(),
+        ));
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(pred, join).unwrap());
+        let (optimized, batches) =
+            optimize_and_collect_pushdown_plan(plan, config.clone()).await;
+        assert_eq!(count_joins_with_df(&optimized), 1);
+        assert_eq!(probe_scan_rows(&optimized), Some(4));
+        assert_batches_sorted_eq!(
+            [
+                "+----+------+------+---------+------+",
+                "| id | c_id | o_id | j_match | mark |",
+                "+----+------+------+---------+------+",
+                "| 1  |      |      | true    | true |",
+                "| 2  | 10   | 999  | false   | true |",
+                "| 4  | 10   | 20   | true    | true |",
+                "| 6  |      | 999  | false   | true |",
+                "+----+------+------+---------+------+",
+            ],
+            &batches
+        );
+    }
+
+    // 7. Embedded projections on HashJoinExec (dropping the join key c_id) and FilterExec,
+    //    plus mixed AND conjuncts (`id >= 2 AND (j_match OR (id <= 4 AND mark))`):
+    //    static conjunct `id >= 2` must NOT leak into Post phase or duplicate on probe_scan.
+    {
+        // RightMark output before projection: [id@0, c_id@1, o_id@2, j_match@3, mark@4]
+        // Project to [id@0, j_match@3, mark@4], dropping join key `c_id`.
+        let join = make_right_mark(
+            make_build_scan(c_batch.clone()),
+            make_probe_scan(),
+            "c_id",
+            Some(vec![0, 3, 4]),
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+        );
+        let join_schema = join.schema();
+        let static_conjunct: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            col("id", &join_schema).unwrap(),
+            Operator::GtEq,
+            lit(2i32),
+        ));
+        let mark_conjunct: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            col("j_match", &join_schema).unwrap(),
+            Operator::Or,
+            Arc::new(BinaryExpr::new(
+                Arc::new(BinaryExpr::new(
+                    col("id", &join_schema).unwrap(),
+                    Operator::LtEq,
+                    lit(4i32),
+                )),
+                Operator::And,
+                col("mark", &join_schema).unwrap(),
+            )),
+        ));
+        let pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            static_conjunct,
+            Operator::And,
+            mark_conjunct,
+        ));
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(
+            FilterExecBuilder::new(pred, join)
+                .apply_projection(Some(vec![0]))
+                .unwrap()
+                .build()
+                .unwrap(),
+        );
+
+        // Run Post directly without Pre: only the rewritten mark conjunct reaches the scan;
+        // the static conjunct `id >= 2` is rewrite-only and must NOT be pushed in Post.
+        let post_only = FilterPushdown::new_post_optimization()
+            .optimize(Arc::clone(&plan), &config)
+            .unwrap();
+        let probe_scan_line = get_plan_string(&post_only)
+            .into_iter()
+            .find(|line| line.contains("projection=[id, c_id, o_id, j_match]"))
+            .expect("probe DataSourceExec line");
+        assert!(
+            probe_scan_line.ends_with(
+                "predicate=j_match@3 OR id@0 <= 4 AND DynamicFilter [ empty ]"
+            ),
+            "rewrite-only static conjunct must not leak to scan in Post phase:\n{probe_scan_line}"
+        );
+        assert_post_idempotent(&plan, &config);
+
+        let (optimized, batches) =
+            optimize_and_collect_pushdown_plan(plan, config.clone()).await;
+        assert_eq!(count_joins_with_df(&optimized), 1);
+        assert_batches_sorted_eq!(
+            ["+----+", "| id |", "+----+", "| 2  |", "| 4  |", "+----+",],
+            &batches
+        );
+    }
+
+    // 8. Plain SortExec (no fetch) between FilterExec and HashJoinExec(RightMark):
+    //    rewrite-only filter passes through SortExec without SortExec inserting a
+    //    duplicate FilterExec, and Post-phase pushdown stays idempotent.
+    {
+        let join = make_right_mark(
+            make_build_scan(c_batch.clone()),
+            make_probe_scan(),
+            "c_id",
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+        );
+        let join_schema = join.schema();
+        let sort = Arc::new(SortExec::new(
+            LexOrdering::new(vec![PhysicalSortExpr::new(
+                col("id", &join_schema).unwrap(),
+                SortOptions::default(),
+            )])
+            .unwrap(),
+            join,
+        ));
+        let pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            col("j_match", &join_schema).unwrap(),
+            Operator::Or,
+            col("mark", &join_schema).unwrap(),
+        ));
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(pred, sort).unwrap());
+
+        assert_post_idempotent(&plan, &config);
+        let (optimized, batches) =
+            optimize_and_collect_pushdown_plan(plan, config.clone()).await;
+        let mut filter_exec_count = 0usize;
+        optimized
+            .apply(|p| {
+                if p.is::<FilterExec>() {
+                    filter_exec_count += 1;
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+        assert_eq!(
+            filter_exec_count, 1,
+            "SortExec must not insert a duplicate FilterExec for rewrite-only Post filters"
+        );
+        assert_eq!(count_joins_with_df(&optimized), 1);
+        assert_eq!(probe_scan_rows(&optimized), Some(3));
+        assert_batches_sorted_eq!(
+            [
+                "+----+------+------+---------+-------+",
+                "| id | c_id | o_id | j_match | mark  |",
+                "+----+------+------+---------+-------+",
+                "| 1  |      |      | true    | false |",
+                "| 2  | 10   | 999  | false   | true  |",
+                "| 4  | 10   | 20   | true    | true  |",
+                "+----+------+------+---------+-------+",
+            ],
+            &batches
+        );
+    }
+
+    // 9. Residual join filter on RightMark: dynamic filter safely over-approximates
+    //    using the equi-join key, while FilterExec evaluates exact `j_match OR mark`.
+    {
+        let filtered_build_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, true),
+            Field::new("b_flag", DataType::Boolean, false),
+        ]));
+        let filtered_build_batch =
+            record_batch!(("k", Int32, [Some(10)]), ("b_flag", Boolean, [false]))
+                .unwrap();
+        let build_scan = TestScanBuilder::new(Arc::clone(&filtered_build_schema))
+            .with_support(true)
+            .with_batches(vec![filtered_build_batch])
+            .build();
+        let join_filter_schema = Arc::new(Schema::new(vec![Field::new(
+            "b_flag",
+            DataType::Boolean,
+            false,
+        )]));
+        let join_filter = JoinFilter::new(
+            col("b_flag", &join_filter_schema).unwrap(),
+            vec![ColumnIndex {
+                index: 1,
+                side: JoinSide::Left,
+            }],
+            join_filter_schema,
+        );
+        let join = Arc::new(
+            HashJoinExec::try_new(
+                build_scan,
+                make_probe_scan(),
+                vec![(
+                    col("k", &filtered_build_schema).unwrap(),
+                    col("c_id", &probe_schema).unwrap(),
+                )],
+                Some(join_filter),
+                &JoinType::RightMark,
+                None,
+                PartitionMode::CollectLeft,
+                NullEquality::NullEqualsNothing,
+                false,
+            )
+            .unwrap(),
+        );
+        let join_schema = join.schema();
+        let pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            col("j_match", &join_schema).unwrap(),
+            Operator::Or,
+            col("mark", &join_schema).unwrap(),
+        ));
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(pred, join).unwrap());
+        let (optimized, batches) =
+            optimize_and_collect_pushdown_plan(plan, config.clone()).await;
+        assert_eq!(count_joins_with_df(&optimized), 1);
+        // Probe scan sees id=1, 2, 4 (id=2 passes key check, then fails residual b_flag).
+        assert_eq!(probe_scan_rows(&optimized), Some(3));
+        assert_batches_sorted_eq!(
+            [
+                "+----+------+------+---------+-------+",
+                "| id | c_id | o_id | j_match | mark  |",
+                "+----+------+------+---------+-------+",
+                "| 1  |      |      | true    | false |",
+                "| 4  | 10   | 20   | true    | false |",
+                "+----+------+------+---------+-------+",
+            ],
+            &batches
+        );
+    }
+
+    // 10. Disabling `enable_join_dynamic_filter_pushdown` suppresses RightMark pushdown.
+    {
+        let mut disabled = config.clone();
+        disabled.optimizer.enable_join_dynamic_filter_pushdown = false;
+        let join = make_right_mark(
+            make_build_scan(c_batch),
+            make_probe_scan(),
+            "c_id",
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+        );
+        let join_schema = join.schema();
+        let pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            col("j_match", &join_schema).unwrap(),
+            Operator::Or,
+            col("mark", &join_schema).unwrap(),
+        ));
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(pred, join).unwrap());
+        let (optimized, _batches) =
+            optimize_and_collect_pushdown_plan(plan, disabled).await;
+        assert_eq!(count_joins_with_df(&optimized), 0);
+        assert_eq!(probe_scan_rows(&optimized), Some(6));
+    }
+}
